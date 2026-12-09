@@ -1,0 +1,21 @@
+{
+  "name": "@ret/shared",
+  "version": "0.0.0",
+  "description": "Limit, money, and keypad arithmetic — shared across the API, app, and widget. dist/ is not tracked in git, so every build environment must run `build` before consuming it (the API Dockerfile and the app's eas-build-post-install hook do this).",
+  "private": true,
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest"
+  },
+  "devDependencies": {
+    "typescript": "^5.7.2",
+    "vitest": "^2.1.8"
+  }
+}

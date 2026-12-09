@@ -1,0 +1,35 @@
+node_modules/
+dist/
+build/
+coverage/
+
+# env
+.env
+.env.*
+!.env.example
+fly.toml
+
+# prisma
+apps/api/prisma/*.db
+
+# expo / rn
+.expo/
+*.jks
+*.keystore
+*.p8
+*.p12
+*.key
+*.mobileprovision
+ios/
+android/
+
+# editor / os / local agent config
+.DS_Store
+*.log
+.idea/
+.vscode/
+**/.claude/
+
+# Expo
+apps/mobile/.expo/
+apps/mobile/dist/

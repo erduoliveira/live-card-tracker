@@ -1,0 +1,61 @@
+# Local development (PostgreSQL only):
+#   pnpm db:up
+#
+# Full self-hosted stack (PostgreSQL + API + Worker):
+#   1. Configure apps/api/.env (point DATABASE_URL to postgresql://ret:ret_local_dev@postgres:5432/ret?schema=public)
+#   2. docker compose --profile selfhost up -d --build
+#   3. docker compose --profile selfhost exec api pnpm exec prisma migrate deploy
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    container_name: ret-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-ret}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-ret_local_dev}
+      POSTGRES_DB: ${POSTGRES_DB:-ret}
+    ports:
+      - "5433:5432"
+    volumes:
+      - ret-pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-ret} -d ${POSTGRES_DB:-ret}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  api:
+    profiles: ["selfhost"]
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    env_file:
+      - apps/api/.env
+    environment:
+      NODE_ENV: production
+      PORT: "8080"
+    ports:
+      - "${API_PORT:-8080}:8080"
+
+  worker:
+    profiles: ["selfhost"]
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command: ["node", "dist/worker.js"]
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    env_file:
+      - apps/api/.env
+    environment:
+      NODE_ENV: production
+
+volumes:
+  ret-pgdata:

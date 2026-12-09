@@ -1,0 +1,22 @@
+node_modules
+**/node_modules
+dist
+**/dist
+.git
+.github
+
+# Secrets never enter the image — in production they are `fly secrets`.
+.env
+**/.env
+**/.env.*
+!**/.env.example
+
+# None of this is needed at runtime, and all of it bloats the build context.
+*.log
+coverage
+**/coverage
+.expo
+**/*.test.ts
+.claude
+docker-compose.yml
+README.md

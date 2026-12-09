@@ -1,0 +1,83 @@
+# Fly.io deployment template for Live Card Tracker API + Worker.
+#
+# Usage:
+#   1. Copy this file to `fly.toml` (gitignored or customized for your own app).
+#   2. Replace `app` with your own Fly.io app name (`fly apps create <name>`).
+#   3. Set secrets with `fly secrets set DATABASE_URL=... PLAID_CLIENT_ID=...` (see apps/api/.env.example).
+#   4. Deploy with `fly deploy`.
+#
+# Tip: Pick a `primary_region` close to your PostgreSQL database (for example `iad`
+# for Neon in `us-east-1`) since each API request makes multiple database round trips.
+
+app = "your-live-card-tracker"
+primary_region = "iad"
+
+[build]
+  dockerfile = "Dockerfile"
+
+# Two process groups built from the same Docker image. Keeping the worker
+# separate ensures heavy initial Plaid transaction syncs never block API
+# requests or health checks.
+[processes]
+  app = "node dist/main.js"
+  worker = "node dist/worker.js"
+
+[env]
+  NODE_ENV = "production"
+  # Must match `internal_port` below.
+  PORT = "8080"
+
+  # Worker polling interval in seconds. Serverless Postgres providers like Neon
+  # auto-suspend after 5 minutes of inactivity, so a 15-minute cycle (900s)
+  # significantly reduces compute hours while webhooks are still recorded
+  # immediately by the API.
+  WORKER_INTERVAL_SECONDS = "900"
+
+  # Environment guard: the API and worker refuse to boot if APP_ENV and
+  # PLAID_ENV disagree, or if EXPECTED_DATABASE_HOST is set and does not match
+  # the database hostname. Set APP_ENV to "sandbox" or "production".
+  APP_ENV = "production"
+  # Optional substring that your database hostname must contain (e.g., your
+  # Neon branch endpoint prefix) to prevent pointing sandbox at production.
+  EXPECTED_DATABASE_HOST = ""
+
+[deploy]
+  # Runs Prisma migrations before routing traffic to new machines.
+  release_command = "pnpm exec prisma migrate deploy"
+
+[http_service]
+  internal_port = 8080
+  processes = ["app"]
+  force_https = true
+
+  # Suspend the machine when idle and wake it on the next request.
+  # Keeping `min_machines_running = 0` allows Fly to actually suspend the
+  # machine and avoid idle compute charges.
+  auto_stop_machines = "suspend"
+  auto_start_machines = true
+  min_machines_running = 0
+
+  [http_service.concurrency]
+    type = "requests"
+    soft_limit = 200
+    hard_limit = 250
+
+# /health intentionally does not query the database so health checks do not
+# keep a serverless database awake 24/7.
+[[http_service.checks]]
+  interval = "15s"
+  timeout = "4s"
+  grace_period = "10s"
+  method = "GET"
+  path = "/health"
+
+[[vm]]
+  processes = ["app"]
+  size = "shared-cpu-1x"
+  memory = "512mb"
+
+# The worker receives no HTTP traffic; pg-boss handles job retries.
+[[vm]]
+  processes = ["worker"]
+  size = "shared-cpu-1x"
+  memory = "512mb"

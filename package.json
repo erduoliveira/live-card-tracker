@@ -1,0 +1,33 @@
+{
+  "name": "live-card-tracker",
+  "version": "1.0.0",
+  "description": "Self-hosted credit card usage tracker backed by Plaid with an Android app.",
+  "license": "MIT",
+  "private": true,
+  "packageManager": "pnpm@10.34.9",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "build": "pnpm -r build",
+    "test": "pnpm -r test",
+    "typecheck": "pnpm -r typecheck",
+    "db:up": "docker compose up -d postgres",
+    "db:down": "docker compose down",
+    "db:migrate": "pnpm --filter @ret/api prisma:migrate",
+    "dev:api": "pnpm --filter @ret/api dev",
+    "dev:worker": "pnpm --filter @ret/api dev:worker",
+    "mobile:start": "pnpm --filter @ret/mobile start"
+  },
+  "devDependencies": {
+    "typescript": "^5.7.2"
+  },
+  "pnpm": {
+    "onlyBuiltDependencies": [
+      "esbuild",
+      "prisma",
+      "@prisma/client",
+      "@prisma/engines"
+    ]
+  }
+}

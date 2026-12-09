@@ -1,0 +1,410 @@
+// Schema for the credit card limits app.
+//
+// Conventions across the entire file:
+//  - Money is BigInt in cents. Never Float, never Decimal.
+//  - Everything belonging to a user carries userId and is filtered by it in every query.
+//  - Raw Plaid payloads go in Json (jsonb) — we store what arrived so we can
+//    reprocess without calling the API again.
+
+generator client {
+  provider = "prisma-client-js"
+
+  // `native` serves local development; `debian-openssl-3.0.x` is the binary
+  // required by the deployment image (node:22-slim). Without the second one,
+  // the container starts and fails on the first query saying it couldn't find the query engine.
+  binaryTargets = ["native", "debian-openssl-3.0.x"]
+}
+
+datasource db {
+  provider = "postgresql"
+
+  // Runtime goes through the pooler: Fly opens multiple connections and opening
+  // a new Postgres connection is expensive.
+  url = env("DATABASE_URL_POOLED")
+
+  // Migrations go direct. Neon's pooler is PgBouncer in transaction mode, and
+  // `prisma migrate` does not work through it — it fails or hangs without
+  // saying why. Any CLI tool that reads DATABASE_URL directly (studio, standalone
+  // scripts) also lands here, which is what we want.
+  directUrl = env("DATABASE_URL")
+}
+
+model User {
+  id String @id @default(uuid()) @db.Uuid
+
+  // Sign in with Apple / Google. The provider's `sub` is the stable identity;
+  // email can change and Apple allows hiding the real address.
+  appleSub  String? @unique
+  googleSub String? @unique
+  email     String?
+  name      String?
+
+  // Without this there is no "Today, 6:42 PM" and no accurate day boundary.
+  // The default is just a starting point: the app sends the device's timezone
+  // at sign-up, and the US has six.
+  timezone String @default("America/New_York")
+
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+  deletedAt DateTime?
+
+  sessions       Session[]
+  items          PlaidItem[]
+  accounts       Account[]
+  transactions   Transaction[]
+  limitChanges   MyLimitChange[]
+  linkSessions   LinkSession[]
+
+  @@map("users")
+}
+
+/// A login session. The refresh token lives here, stored as a hash.
+model Session {
+  id     String @id @default(uuid()) @db.Uuid
+  userId String @db.Uuid
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  /// SHA-256 of the refresh token. The secret itself is never saved: storing it
+  /// would hand over everyone's sessions to anyone who reads the table.
+  refreshTokenHash String @unique
+
+  expiresAt DateTime
+  /// Set when the session ends: sign-out, rotation, or bulk revocation due to
+  /// suspected reuse.
+  revokedAt DateTime?
+  /// Why it was revoked — useful for support and investigation.
+  revokedReason String?
+
+  /// Helps the user recognize the session in a future devices screen.
+  userAgent String?
+
+  createdAt  DateTime @default(now())
+  lastUsedAt DateTime @default(now())
+
+  @@index([userId, revokedAt])
+  @@index([expiresAt])
+  @@map("sessions")
+}
+
+enum ItemStatus {
+  /// Syncing normally.
+  active
+  /// ITEM_LOGIN_REQUIRED — needs reconnection via Link in update mode.
+  login_required
+  /// Consent approaching expiration (EU/UK).
+  pending_expiration
+  /// User revoked access at the bank or in Plaid.
+  revoked
+  /// Removed by us via /item/remove.
+  removed
+}
+
+/// A connection to a financial institution. One item can have multiple cards.
+model PlaidItem {
+  id     String @id @default(uuid()) @db.Uuid
+  userId String @db.Uuid
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  plaidItemId String @unique
+
+  /// Encrypted at rest with TOKEN_ENCRYPTION_KEY. NEVER sent to the client.
+  accessTokenCiphertext String
+
+  institutionId    String
+  institutionName  String?
+  /// Base64 logo and color come from /institutions/get_by_id. Cached here to
+  /// avoid re-fetching on every render.
+  institutionLogo  String?
+  institutionColor String?
+
+  /// Cursor for /transactions/sync. Advances in the SAME transaction as the
+  /// mutations — this invariant prevents losing or duplicating transactions.
+  transactionsCursor String?
+
+  status ItemStatus @default(active)
+
+  /// Last item error from the ITEM: ERROR webhook. Triggers the reconnection UI.
+  errorCode    String?
+  errorType    String?
+  errorMessage String?
+
+  consentExpirationTime DateTime?
+
+  lastSuccessfulSyncAt DateTime?
+  lastSyncAttemptAt    DateTime?
+  /// Refresh button throttle: /accounts/balance/get is billed and rate-limited
+  /// per item.
+  lastBalanceRefreshAt DateTime?
+
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+  removedAt DateTime?
+
+  accounts Account[]
+  webhooks PlaidWebhookEvent[]
+
+  @@index([userId, status])
+  @@map("plaid_items")
+}
+
+enum LimitSource {
+  /// balances.limit was provided.
+  plaid
+  /// Derived from current + available because limit was null.
+  derived
+  /// Entered manually by the user because Plaid reported neither.
+  manual
+}
+
+/// Plaid does not return the card network. We extract it from official_name via
+/// regex, and when that fails, the user picks it.
+enum CardNetwork {
+  visa
+  mastercard
+  amex
+  discover
+  other
+  unknown
+}
+
+/// A credit card. Only type=credit / subtype=credit card belong here.
+model Account {
+  id     String @id @default(uuid()) @db.Uuid
+  userId String @db.Uuid
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  itemId String    @db.Uuid
+  item   PlaidItem @relation(fields: [itemId], references: [id], onDelete: Cascade)
+
+  plaidAccountId String @unique
+  /// Survives re-linking, unlike plaidAccountId. This is how we recognize the
+  /// same card after reconnecting.
+  persistentAccountId String?
+
+  name         String
+  officialName String?
+  /// The last 4 digits — "•••• 4417".
+  mask    String?
+  subtype String?
+
+  // --- balances, as returned by Plaid ---
+  balanceCurrentCents   BigInt?
+  balanceAvailableCents BigInt?
+  /// balances.limit. Frequently null — which is why limitSource exists.
+  bankLimitPlaidCents   BigInt?
+  isoCurrencyCode       String?
+  /// balances.last_updated_datetime, sent only by some banks. When null, the
+  /// "last updated" timestamp falls back to balanceFetchedAt.
+  balanceLastUpdatedAt  DateTime?
+  balanceFetchedAt      DateTime?
+
+  // --- our own fields, not from Plaid ---
+  /// Bank limit entered by the user when Plaid did not report it.
+  bankLimitManualCents BigInt?
+  /// Which source resolved the limit. Null = still unknown, so the UI prompts for it.
+  limitSource          LimitSource?
+
+  /// Self-imposed limit. Null = bank limit applies.
+  myLimitCents BigInt?
+
+  /// "Personal", "Travel" — user-chosen name, not Plaid's.
+  nickname    String?
+  cardNetwork CardNetwork @default(unknown)
+
+  /// Index into CARD_PALETTE (@ret/shared). Assigned once, when the card is
+  /// imported — the first colour no active card is using — so removing a
+  /// card never repaints the others.
+  colorIndex Int @default(0)
+
+  displayOrder Int       @default(0)
+  archivedAt   DateTime?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  transactions  Transaction[]
+  snapshots     BalanceSnapshot[]
+  limitChanges  MyLimitChange[]
+
+  @@index([userId, archivedAt, displayOrder])
+  @@index([itemId])
+  @@index([persistentAccountId])
+  @@map("accounts")
+}
+
+model Transaction {
+  id     String @id @default(uuid()) @db.Uuid
+  userId String @db.Uuid
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  accountId String  @db.Uuid
+  account   Account @relation(fields: [accountId], references: [id], onDelete: Cascade)
+
+  /// Webhook idempotency lives on this unique constraint.
+  plaidTransactionId String @unique
+  /// When a pending transaction posts, Plaid sends the new one with this field
+  /// pointing to the old one, and puts the old one in removed[]. Intentionally
+  /// a plain string without a FK, because arrival order is not guaranteed.
+  pendingTransactionId String?
+
+  pending Boolean
+
+  /// Positive = outflow, per Plaid's credit card convention.
+  amountCents     BigInt
+  isoCurrencyCode String?
+
+  /// Posting date.
+  date DateTime @db.Date
+  /// Authorization date and time. Optional per institution — which is why
+  /// "Today, 6:42 PM" needs a fallback to `date`.
+  authorizedDate     DateTime? @db.Date
+  datetime           DateTime?
+  authorizedDatetime DateTime?
+
+  /// Raw bank descriptor.
+  name String
+  /// Clean merchant name — "Publix". May be null, in which case we fall back to `name`.
+  merchantName    String?
+  merchantEntityId String?
+  logoUrl         String?
+  website         String?
+
+  /// Full personal_finance_category payload, for future categorization.
+  personalFinanceCategory Json?
+  paymentChannel          String?
+
+  /// Soft delete from removed[]. We never hard-delete: the removed row is
+  /// evidence that a pending transaction posted.
+  removedAt DateTime?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  /// Serves the card detail list and "See all" — the only ordering the app requests.
+  @@index([accountId, date(sort: Desc), plaidTransactionId])
+  @@index([userId, date(sort: Desc)])
+  @@index([accountId, pending])
+  @@index([pendingTransactionId])
+  @@map("transactions")
+}
+
+enum WebhookStatus {
+  pending
+  processing
+  processed
+  failed
+  /// JWT verification failed — kept for audit and never processed.
+  rejected
+}
+
+/// Every Plaid webhook lands here first. The endpoint saves it, responds 200,
+/// and only then enqueues — Plaid gives up if we take too long.
+model PlaidWebhookEvent {
+  id String @id @default(uuid()) @db.Uuid
+
+  /// May be null if the item is not ours or does not exist yet.
+  itemId String?    @db.Uuid
+  item   PlaidItem? @relation(fields: [itemId], references: [id], onDelete: SetNull)
+
+  plaidItemId String?
+  webhookType String
+  webhookCode String
+
+  /// The full request body, as received.
+  payload Json
+
+  /// Result of verifying the Plaid-Verification header.
+  verificationOk Boolean
+
+  status      WebhookStatus @default(pending)
+  attempts    Int           @default(0)
+  lastError   String?
+  receivedAt  DateTime      @default(now())
+  processedAt DateTime?
+
+  @@index([status, receivedAt])
+  @@index([plaidItemId, webhookCode])
+  @@map("plaid_webhook_events")
+}
+
+/// Log of Plaid API calls. The request_id is what Plaid support asks for in
+/// every investigation — without it, there's no conversation.
+model PlaidApiCall {
+  id String @id @default(uuid()) @db.Uuid
+
+  endpoint      String
+  plaidRequestId String?
+  plaidItemId   String?
+  httpStatus    Int?
+  durationMs    Int?
+  errorCode     String?
+  errorType     String?
+
+  createdAt DateTime @default(now())
+
+  @@index([plaidItemId, createdAt])
+  @@index([endpoint, createdAt])
+  @@map("plaid_api_calls")
+}
+
+/// Balance snapshot on each fetch. Cheap, and lets us debug "used"
+/// discrepancies and build history later.
+model BalanceSnapshot {
+  id String @id @default(uuid()) @db.Uuid
+
+  accountId String  @db.Uuid
+  account   Account @relation(fields: [accountId], references: [id], onDelete: Cascade)
+
+  currentCents   BigInt?
+  availableCents BigInt?
+  limitCents     BigInt?
+
+  /// Computed used amount at this fetch, to compare formulas against real data.
+  computedUsedCents BigInt?
+
+  fetchedAt DateTime @default(now())
+
+  @@index([accountId, fetchedAt(sort: Desc)])
+  @@map("balance_snapshots")
+}
+
+/// link_session_id from onSuccess. This is the identifier Plaid support asks
+/// for when investigating connection failures.
+model LinkSession {
+  id     String @id @default(uuid()) @db.Uuid
+  userId String @db.Uuid
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  linkSessionId String?
+  requestId     String?
+  /// create | update — update mode is for reconnecting.
+  mode          String  @default("create")
+  institutionId String?
+  status        String  @default("started")
+  errorCode     String?
+
+  createdAt   DateTime  @default(now())
+  completedAt DateTime?
+
+  @@index([userId, createdAt])
+  @@map("link_sessions")
+}
+
+/// Audit log for "my limit" changes. Users will want to know why the bar
+/// changed color.
+model MyLimitChange {
+  id     String @id @default(uuid()) @db.Uuid
+  userId String @db.Uuid
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  accountId String  @db.Uuid
+  account   Account @relation(fields: [accountId], references: [id], onDelete: Cascade)
+
+  fromCents BigInt?
+  toCents   BigInt?
+
+  createdAt DateTime @default(now())
+
+  @@index([accountId, createdAt(sort: Desc)])
+  @@map("my_limit_changes")
+}
